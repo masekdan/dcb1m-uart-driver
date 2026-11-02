@@ -15,7 +15,7 @@ MODULE_AUTHOR("Daniel Masek");
 #define DEVICE_NAME "ttyDCB1M"
 
 /*
-[root@workstation ~]# ls -l /dev/ttyUSB0 
+[root@workstation ~]# ls -l /dev/ttyUSB0
 crw-rw---- 1 root uucp 188, 0  1. lis 17.28 /dev/ttyUSB0
 */
 #define TARGET_TTY_DEV MKDEV(188, 0)
@@ -26,7 +26,7 @@ static struct class *dev_class;
 static struct cdev my_cdev; // new device
 
 // where will be messages redirected
-static struct tty_struct *target_tty = NULL; 
+static struct tty_struct *target_tty = NULL;
 
 // set DTR to 1
 static int set_hdc_high(struct tty_struct *tty)
@@ -85,6 +85,12 @@ static int init_uart(void)
     struct ktermios tos;
 
     target_tty = tty_kopen_exclusive(TARGET_TTY_DEV); // opens uart device
+
+    if (IS_ERR(target_tty))
+    {
+        pr_err("Cannot open destination port\n");
+        return PTR_ERR(target_tty);
+    }
 
     tos = target_tty->termios;
 
@@ -215,7 +221,16 @@ static int __init dcb1m_init(void)
         return -1;
     }
 
-    init_uart();
+    if (init_uart() < 0)
+    {
+        pr_err("Failed to initialize UART\n");
+        device_destroy(dev_class, dev_num);
+        class_destroy(dev_class);
+        cdev_del(&my_cdev);
+        unregister_chrdev_region(dev_num, 1);
+        return -EIO;
+    }
+
     pr_info("Module loaded, /dev/ttyDCB1M created\n");
 
     return 0;
