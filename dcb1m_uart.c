@@ -36,16 +36,15 @@ static int set_hdc_high(struct tty_struct *tty)
     if (!tty || !tty->ops->tiocmget || !tty->ops->tiocmset)
         return -EINVAL;
 
-    // Získání aktuálního stavu
     status = tty->ops->tiocmget(tty);
     if (status < 0)
         return status;
 
-    // Nastavení DTR bitu (set=TIOCM_DTR, clear=0)
+
     status |= TIOCM_DTR;
     tty->ops->tiocmset(tty, TIOCM_DTR, 0);
 
-    // Prodleva 50 ms
+    pr_info("DCB1M: HDC set to 1\n");
     msleep(50);
 
     return status;
@@ -56,18 +55,18 @@ static int set_hdc_low(struct tty_struct *tty)
 {
 
     int status;
-    if (!tty || !tty->ops->tiocmget || !tty->ops->tiocmset)
+    if (!target_tty || !target_tty->ops->tiocmget || !target_tty->ops->tiocmset)
         return -EINVAL;
 
-    status = tty->ops->tiocmget(tty);
+    status = target_tty->ops->tiocmget(tty);
     if (status < 0)
         return status;
 
     status |= TIOCM_DTR;
-    tty->ops->tiocmset(tty, 0, TIOCM_DTR);
+    target_tty->ops->tiocmset(target_tty, 0, TIOCM_DTR);
 
     msleep(50);
-
+    pr_info("DCB1M: HDC set to 0\n");
     return status;
 }
 
@@ -77,8 +76,28 @@ static int tty_send_data(struct tty_struct *tty, const char *buf, size_t len)
     if (!tty || !tty->ops->write)
         return -EINVAL;
 
+    if (tty->ops->flush_chars)
+        tty->ops->flush_chars(tty);
+
     return tty->ops->write(tty, buf, len);
 }
+
+static int set_register(char reg, char value)
+{
+    set_hdc_high(target_tty);
+
+    //target_tty->ops->write(target_tty, value, 3);
+
+    set_hdc_low(target_tty);
+
+    return 0;
+}
+
+static int get_register(char reg)
+{
+    return 0;
+}
+
 
 static int init_uart(void)
 {
@@ -88,7 +107,7 @@ static int init_uart(void)
 
     if (IS_ERR(target_tty))
     {
-        pr_err("Cannot open destination port\n");
+        pr_err("DCB1M: Cannot open destination port\n");
         return PTR_ERR(target_tty);
     }
 
@@ -125,11 +144,12 @@ static int init_uart(void)
     {
         char freq_set[3] = {0xF5, 0x02, 0xB5};
         ret = target_tty->ops->write(target_tty, freq_set, 3);
-        pr_info("Freq set to 23.1 MHz\n");
+        pr_info("DCB1M: Freq set to 23.1 MHz\n");
     }
 
-    msleep(50);
     set_hdc_low(target_tty);
+
+    msleep(50);
 
     return 0;
 }
@@ -144,10 +164,7 @@ static int dcb1m_release(struct inode *inodep, struct file *filep)
     return 0;
 }
 
-/*static ssize_t dcb1m_write(struct file *filep, const char __user *buffer, size_t len, loff_t *offset)
-{
-    return tty_send_data(target_tty, buffer, len);
-}*/
+
 
 static ssize_t dcb1m_write(struct file *filep, const char __user *buffer, size_t len, loff_t *offset)
 {
@@ -170,10 +187,16 @@ static ssize_t dcb1m_write(struct file *filep, const char __user *buffer, size_t
     ret = tty_send_data(target_tty, kernel_buf, len);
     kfree(kernel_buf);
 
+    pr_info("DCB1M: Data sent %d bytes\n",ret);
     return (ret < 0) ? ret : len;
 }
 
 static long dcb1m_ioctl(struct file *filep, unsigned int request, unsigned long status)
+{
+    return 0;
+}
+
+static ssize_t dcb1m_read(struct file * filep, char * buf, size_t len, loff_t * offset)
 {
     return 0;
 }
@@ -183,6 +206,7 @@ static struct file_operations fops = {
     .open = dcb1m_open,
     .release = dcb1m_release,
     .write = dcb1m_write,
+    .read = dcb1m_read,
     .unlocked_ioctl = dcb1m_ioctl,
 };
 
@@ -191,14 +215,14 @@ static int __init dcb1m_init(void)
 
     if (alloc_chrdev_region(&dev_num, 0, 1, DEVICE_NAME) < 0)
     {
-        pr_err("Error with region alocation\n");
+        pr_err("DCB1M: Error with region alocation\n");
         return -1;
     }
 
     cdev_init(&my_cdev, &fops);
     if (cdev_add(&my_cdev, dev_num, 1) < 0)
     {
-        pr_err("Error withing cdeb_add\n");
+        pr_err("DCB1M: Error withing cdeb_add\n");
         unregister_chrdev_region(dev_num, 1);
         return -1;
     }
@@ -206,7 +230,7 @@ static int __init dcb1m_init(void)
     dev_class = class_create("my_class");
     if (IS_ERR(dev_class))
     {
-        pr_err("Error with class creation\n");
+        pr_err("DCB1M: Error with class creation\n");
         cdev_del(&my_cdev);
         unregister_chrdev_region(dev_num, 1);
         return PTR_ERR(dev_class);
@@ -214,7 +238,7 @@ static int __init dcb1m_init(void)
 
     if (IS_ERR(device_create(dev_class, NULL, dev_num, NULL, DEVICE_NAME)))
     {
-        pr_err("Error unable to create device\n");
+        pr_err("DCB1M: Error unable to create device\n");
         class_destroy(dev_class);
         cdev_del(&my_cdev);
         unregister_chrdev_region(dev_num, 1);
@@ -223,7 +247,7 @@ static int __init dcb1m_init(void)
 
     if (init_uart() < 0)
     {
-        pr_err("Failed to initialize UART\n");
+        pr_err("DCB1M: Failed to initialize UART\n");
         device_destroy(dev_class, dev_num);
         class_destroy(dev_class);
         cdev_del(&my_cdev);
@@ -231,7 +255,7 @@ static int __init dcb1m_init(void)
         return -EIO;
     }
 
-    pr_info("Module loaded, /dev/ttyDCB1M created\n");
+    pr_info("DCB1M: Module loaded, /dev/ttyDCB1M created\n");
 
     return 0;
 }
@@ -247,7 +271,7 @@ static void __exit dcb1m_exit(void)
     class_destroy(dev_class);
     cdev_del(&my_cdev);
     unregister_chrdev_region(dev_num, 1);
-    pr_info("Module unloaded\n");
+    pr_info("DCB1M: Module unloaded\n");
 }
 
 module_init(dcb1m_init);
