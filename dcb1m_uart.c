@@ -15,8 +15,29 @@ MODULE_AUTHOR("Daniel Masek");
 
 #define DEVICE_NAME "ttyDCB1M_U"
 
-
 #define TARGET_TTY_DEV "/dev/ttyUSB1"
+
+//Registers
+#define REG_0 0x00
+#define REG_1 0x01
+#define REG_2 0x02
+#define REG_3 0x03
+#define REG_4 0x04
+#define REG_5 0x05
+#define REG_6 0x06
+#define REG_3C 0x3C
+#define REG_3D 0x3D
+#define REG_3E 0x3E
+#define REG_7 0x07
+#define REG_8 0x08
+
+// read only register
+#define REG_59 0x59
+#define REG_5A 0x5A
+#define REG_5B 0x5B
+#define REG_5C 0x5C
+#define REG_5D 0x5D
+#define REG_5E 0x5E
 
 // new device variables
 static dev_t dev_num;
@@ -67,7 +88,6 @@ static int set_hdc(struct tty_struct *tty, int status)
         return -EINVAL;
     }
 
-    //msleep(50);
     return status;
 }
 
@@ -76,34 +96,6 @@ static void sync_nonblock(struct file *dst, struct file *src)
 	dst->f_flags = (dst->f_flags & ~O_NONBLOCK) | (src->f_flags & O_NONBLOCK);
 }
 
-// send bytes to device
-/*static ssize_t tty_send_data(struct dcb1m_ctx* ctx, const char *buf, size_t count)
-{
-    struct tty_struct *tty;
-    tty = extract_tty(ctx);
-    size_t done = 0;
-    ssize_t ret = 0;
-
-    while (done < count)
-    {
-        loff_t pos = 0;
-        pr_info("GOT HERE\n");
-        ret = kernel_write(ctx->tty_f, buf + done, count - done, &pos);
-        if (ret <= 0)
-            break;
-        
-        done += ret;
-    }
-
-    if (done && tty)
-    {
-        tty_wait_until_sent(tty, msecs_to_jiffies(2000));
-    }
-
-    pr_info("DCB1M: Data sent: %d bytes\n",done);
-    return done ? (ssize_t)done : ret;
-
-}*/
 
 static ssize_t tty_send_data(struct dcb1m_ctx *ctx, const char *buf, size_t count)
 {
@@ -138,14 +130,42 @@ static ssize_t tty_read_data(struct dcb1m_ctx *ctx, const char *buf, size_t coun
 
 }
 
-static int set_register(char reg, char value)
+static int set_register(struct dcb1m_ctx *ctx,unsigned char reg, char value)
 {
+
+    struct tty_struct *tty = extract_tty(ctx);
+
+    set_hdc(tty,1);
+
+    char reg_seq[3] = {0xF5,reg,value};
+    tty_send_data(ctx,reg_seq,3);
+
+    set_hdc(tty,0);
+
+    pr_info("DCB1M: Register 0x%x set to 0x%x\n",reg,value);
+
     return 0;
 }
 
-static int get_register(char reg)
+static unsigned long get_register(struct dcb1m_ctx *ctx, char reg)
 {
-    return 0;
+    struct tty_struct *tty = extract_tty(ctx);
+
+    unsigned long value;
+
+    set_hdc(tty,1);
+
+    unsigned char cmd[2] = {0xFD, reg};
+    tty_send_data(ctx, cmd, 2);
+
+    unsigned char response = 0;
+    tty_read_data(ctx,&response,1);
+
+    pr_info("DCB1M: REG value: %x",response);
+
+    set_hdc(tty,0);
+
+    return response;
 }
 
 
@@ -209,14 +229,9 @@ static int init_uart(struct inode* inode, struct file*file)
     uint8_t learn = 0xF5;
     ret = tty_send_data(ctx,(char*)&learn,1);
 
-    set_hdc(tty,1);
 
-    char freq_seq[3] = {0xF5,0x02,0xB5};
-    ret = tty_send_data(ctx,freq_seq,3);
-    pr_info("DCB1M: Freq set to 23.1 MHz\n");
-    
-    set_hdc(tty,0);
-    
+    set_register(ctx,REG_2,0xA0);
+    pr_info("DCB1M: Freq set to 21 MHz\n");    
 
     return 0;
 }
@@ -323,6 +338,35 @@ static ssize_t dcb1m_read(struct file *filep, char __user *buffer, size_t len, l
 
 static long dcb1m_ioctl(struct file *filep, unsigned int request, unsigned long status)
 {
+    struct dcb1m_ctx* ctx = filep->private_data;
+    struct tty_struct *tty = extract_tty(ctx);
+
+    
+
+    switch (request)
+    {
+    case 0: // set frequency
+        
+        if (status < 50 || status > 300)
+        {
+            pr_err("DCB1M: Invalid frequency\n");
+            return -EINVAL;
+        }
+        long freq_i = status - 50;
+        set_register(ctx,REG_2,(unsigned char)freq_i);
+        break;
+    
+    case 1: // get frequency
+        long freq_o = get_register(ctx,REG_2);
+        put_user(freq_o, (long __user*)status);
+        break;
+    
+    default:
+        break;
+    }
+
+
+
     return 0;
 }
 
