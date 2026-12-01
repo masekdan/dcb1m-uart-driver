@@ -168,6 +168,48 @@ static unsigned long get_register(struct dcb1m_ctx *ctx, char reg)
     return response;
 }
 
+static int set_baud_rate(struct dcb1m_ctx *ctx, int  baudrate)
+{
+    struct ktermios tos;
+    struct tty_struct *tty;
+
+    tty = extract_tty(ctx);
+    if (!tty)
+    {
+        pr_err("DCB1M: Failed to extract tty\n.");
+        filp_close(ctx->tty_f, NULL);
+        kfree(ctx);
+        return -EINVAL;
+    }
+
+    down_read(&tty->termios_rwsem);
+    tos = tty->termios;
+    up_read(&tty->termios_rwsem);
+
+    ctx->baud = baudrate;
+
+    tos.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    tos.c_oflag &= ~OPOST;
+    tos.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    tos.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
+    tos.c_cflag |= (CS8 | CLOCAL | CREAD);
+
+    tos.c_cc[VMIN] = 0;
+    tos.c_cc[VTIME] = 20;
+
+    tty_termios_encode_baud_rate(&tos, ctx->baud, ctx->baud);
+
+    tty_set_termios(tty, &tos);
+
+    set_hdc(tty,0);
+
+    int ret;
+    uint8_t learn = 0xF5;
+    ret = tty_send_data(ctx,(char*)&learn,1);
+
+    return 0;
+}
+
 
 
 static int init_uart(struct inode* inode, struct file*file)
@@ -185,7 +227,6 @@ static int init_uart(struct inode* inode, struct file*file)
 
     mutex_init(&ctx->lock);
 
-    ctx->baud = 115200;
 
     ctx->tty_f = filp_open(TARGET_TTY_DEV, O_RDWR | O_NOCTTY, 0);
     if (IS_ERR(ctx->tty_f))
@@ -195,40 +236,9 @@ static int init_uart(struct inode* inode, struct file*file)
         return -EINVAL;
     }
 
-    tty = extract_tty(ctx);
-    if (!tty)
-    {
-        pr_err("DCB1M: Failed to extract tty\n.");
-        filp_close(ctx->tty_f, NULL);
-        kfree(ctx);
-        return -EINVAL;
-    }
-
-    down_read(&tty->termios_rwsem);
-    tos = tty->termios;
-    up_read(&tty->termios_rwsem);
-    
-    tos.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
-    tos.c_oflag &= ~OPOST;
-    tos.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
-    tos.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
-    tos.c_cflag |= (CS8 | CLOCAL | CREAD);
-
-    tos.c_cc[VMIN] = 0;
-    tos.c_cc[VTIME] = 20;
-
-    tty_termios_encode_baud_rate(&tos, ctx->baud, ctx->baud);
-
-    tty_set_termios(tty, &tos);
+    set_baud_rate(ctx,115200);
 
     file->private_data = ctx;
-
-    set_hdc(tty,0);
-
-    int ret;
-    uint8_t learn = 0xF5;
-    ret = tty_send_data(ctx,(char*)&learn,1);
-
 
     set_register(ctx,REG_2,0xA0);
     pr_info("DCB1M: Freq set to 21 MHz\n");    
@@ -359,6 +369,10 @@ static long dcb1m_ioctl(struct file *filep, unsigned int request, unsigned long 
     case 1: // get frequency
         long freq_o = get_register(ctx,REG_2);
         put_user(freq_o, (long __user*)status);
+        break;
+
+    case 2: // set baud rate
+        set_baud_rate(ctx,status);
         break;
     
     default:
