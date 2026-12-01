@@ -1,95 +1,145 @@
 #include <linux/module.h>
-#include <linux/kernel.h>
+#include <linux/miscdevice.h>
 #include <linux/fs.h>
-#include <linux/uaccess.h>
-#include <linux/delay.h>
-#include <linux/sched.h>
-#include <linux/cdev.h>
+#include <linux/file.h>
 #include <linux/tty.h>
-#include <linux/tty_driver.h>
+#include <linux/termios.h>
+#include <linux/slab.h>
+#include <linux/mutex.h>
+#include <linux/jiffies.h>
+#include <linux/uaccess.h>
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("DCB1M Driver");
+MODULE_DESCRIPTION("DCB1M UART Driver");
 MODULE_AUTHOR("Daniel Masek");
 
-#define DEVICE_NAME "ttyDCB1M"
+#define DEVICE_NAME "ttyDCB1M_U"
 
-/*
-[root@workstation ~]# ls -l /dev/ttyUSB0
-crw-rw---- 1 root uucp 188, 0  1. lis 17.28 /dev/ttyUSB0
-*/
-#define TARGET_TTY_DEV MKDEV(188, 0)
+
+#define TARGET_TTY_DEV "/dev/ttyUSB1"
 
 // new device variables
 static dev_t dev_num;
 static struct class *dev_class;
 static struct cdev my_cdev; // new device
 
-// where will be messages redirected
-static struct tty_struct *target_tty = NULL;
 
-// set DTR to 1
-static int set_hdc_high(struct tty_struct *tty)
+// file, semaphore and baud rate
+struct dcb1m_ctx {
+	struct file *tty_f;
+	struct mutex lock;
+    int baud;
+};
+
+// extract tty from file
+// file
+struct dcb1m_tty_file_private {
+	struct tty_struct *tty;
+	struct file *file;
+	struct list_head list;
+};
+
+static struct tty_struct* extract_tty(struct dcb1m_ctx* ctx)
 {
-    int status;
+    struct dcb1m_tty_file_private *priv = ctx->tty_f->private_data;
+    
+    return priv ? priv->tty : NULL;
+}
+
+
+// set DTR
+static int set_hdc(struct tty_struct *tty, int status)
+{
 
     if (!tty || !tty->ops->tiocmget || !tty->ops->tiocmset)
         return -EINVAL;
 
-    status = tty->ops->tiocmget(tty);
-    if (status < 0)
-        return status;
+    if (status)
+    {
+        tty->ops->tiocmset(tty, TIOCM_DTR, 0);
+    }
+    else if (!status)
+    {
+        tty->ops->tiocmset(tty, 0, TIOCM_DTR);
+    }
+    else {
+        pr_err("DCB1M: Invalid DTR value.\n");
+        return -EINVAL;
+    }
 
-
-    status |= TIOCM_DTR;
-    tty->ops->tiocmset(tty, TIOCM_DTR, 0);
-
-    pr_info("DCB1M: HDC set to 1\n");
-    msleep(50);
-
+    //msleep(50);
     return status;
 }
 
-// set DTR to 0
-static int set_hdc_low(struct tty_struct *tty)
+static void sync_nonblock(struct file *dst, struct file *src)
 {
-
-    int status;
-    if (!target_tty || !target_tty->ops->tiocmget || !target_tty->ops->tiocmset)
-        return -EINVAL;
-
-    status = target_tty->ops->tiocmget(tty);
-    if (status < 0)
-        return status;
-
-    status |= TIOCM_DTR;
-    target_tty->ops->tiocmset(target_tty, 0, TIOCM_DTR);
-
-    msleep(50);
-    pr_info("DCB1M: HDC set to 0\n");
-    return status;
+	dst->f_flags = (dst->f_flags & ~O_NONBLOCK) | (src->f_flags & O_NONBLOCK);
 }
 
 // send bytes to device
-static int tty_send_data(struct tty_struct *tty, const char *buf, size_t len)
+/*static ssize_t tty_send_data(struct dcb1m_ctx* ctx, const char *buf, size_t count)
 {
-    if (!tty || !tty->ops->write)
-        return -EINVAL;
+    struct tty_struct *tty;
+    tty = extract_tty(ctx);
+    size_t done = 0;
+    ssize_t ret = 0;
 
-    if (tty->ops->flush_chars)
-        tty->ops->flush_chars(tty);
+    while (done < count)
+    {
+        loff_t pos = 0;
+        pr_info("GOT HERE\n");
+        ret = kernel_write(ctx->tty_f, buf + done, count - done, &pos);
+        if (ret <= 0)
+            break;
+        
+        done += ret;
+    }
 
-    return tty->ops->write(tty, buf, len);
+    if (done && tty)
+    {
+        tty_wait_until_sent(tty, msecs_to_jiffies(2000));
+    }
+
+    pr_info("DCB1M: Data sent: %d bytes\n",done);
+    return done ? (ssize_t)done : ret;
+
+}*/
+
+static ssize_t tty_send_data(struct dcb1m_ctx *ctx, const char *buf, size_t count)
+{
+	struct tty_struct *tty = extract_tty(ctx);
+	size_t done = 0;
+	ssize_t ret = 0;
+
+	while (done < count) {
+		loff_t pos = 0;
+
+		ret = kernel_write(ctx->tty_f, buf + done, count - done, &pos);
+		if (ret <= 0)
+			break;
+		done += ret;
+	}
+
+	if (done && tty)
+		tty_wait_until_sent(tty, msecs_to_jiffies(500));
+
+	pr_info("DCB1M: Data sent: %zu bytes\n", done);
+	return done ? (ssize_t)done : ret;
+}
+
+static ssize_t tty_read_data(struct dcb1m_ctx *ctx, const char *buf, size_t count)
+{
+    ssize_t ret;
+    loff_t pos = 0;
+
+    ret = kernel_read(ctx->tty_f, buf, count, &pos);
+    
+    return ret;
+
 }
 
 static int set_register(char reg, char value)
 {
-    set_hdc_high(target_tty);
-
-    //target_tty->ops->write(target_tty, value, 3);
-
-    set_hdc_low(target_tty);
-
     return 0;
 }
 
@@ -99,68 +149,101 @@ static int get_register(char reg)
 }
 
 
-static int init_uart(void)
+
+static int init_uart(struct inode* inode, struct file*file)
 {
     struct ktermios tos;
+    struct tty_struct *tty;
+    struct dcb1m_ctx *ctx;
 
-    target_tty = tty_kopen_exclusive(TARGET_TTY_DEV); // opens uart device
-
-    if (IS_ERR(target_tty))
+    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx)
     {
-        pr_err("DCB1M: Cannot open destination port\n");
-        return PTR_ERR(target_tty);
+        pr_err("DCB1M: Failed to allocate context.\n");
+        return -EINVAL;
     }
 
-    tos = target_tty->termios;
+    mutex_init(&ctx->lock);
 
+    ctx->baud = 115200;
+
+    ctx->tty_f = filp_open(TARGET_TTY_DEV, O_RDWR | O_NOCTTY, 0);
+    if (IS_ERR(ctx->tty_f))
+    {
+        pr_err("DCB1M: Failed to open %s\n",TARGET_TTY_DEV);
+        kfree(ctx);
+        return -EINVAL;
+    }
+
+    tty = extract_tty(ctx);
+    if (!tty)
+    {
+        pr_err("DCB1M: Failed to extract tty\n.");
+        filp_close(ctx->tty_f, NULL);
+        kfree(ctx);
+        return -EINVAL;
+    }
+
+    down_read(&tty->termios_rwsem);
+    tos = tty->termios;
+    up_read(&tty->termios_rwsem);
+    
     tos.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
     tos.c_oflag &= ~OPOST;
     tos.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
     tos.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
     tos.c_cflag |= (CS8 | CLOCAL | CREAD);
 
-    tty_encode_baud_rate(target_tty, 115200, 115200);
-
     tos.c_cc[VMIN] = 0;
     tos.c_cc[VTIME] = 20;
 
-    target_tty->termios = tos;
+    tty_termios_encode_baud_rate(&tos, ctx->baud, ctx->baud);
 
-    if (target_tty->ops->set_termios)
-        target_tty->ops->set_termios(target_tty, &tos);
+    tty_set_termios(tty, &tos);
+
+    file->private_data = ctx;
+
+    set_hdc(tty,0);
 
     int ret;
+    uint8_t learn = 0xF5;
+    ret = tty_send_data(ctx,(char*)&learn,1);
 
-    set_hdc_low(target_tty);
-    {
-        uint8_t learn = 0xF5;
-        ret = tty_send_data(target_tty, (char *)&learn, 1);
-        pr_info("DCB1M: Odeslán learn bajt 0xF5, výsledek: %d\n", ret);
-    }
+    set_hdc(tty,1);
 
-    // set freq
-    set_hdc_high(target_tty);
-
-    {
-        char freq_set[3] = {0xF5, 0x02, 0xB5};
-        ret = target_tty->ops->write(target_tty, freq_set, 3);
-        pr_info("DCB1M: Freq set to 23.1 MHz\n");
-    }
-
-    set_hdc_low(target_tty);
-
-    msleep(50);
+    char freq_seq[3] = {0xF5,0x02,0xB5};
+    ret = tty_send_data(ctx,freq_seq,3);
+    pr_info("DCB1M: Freq set to 23.1 MHz\n");
+    
+    set_hdc(tty,0);
+    
 
     return 0;
 }
 
 static int dcb1m_open(struct inode *inodep, struct file *filep)
 {
+    if (init_uart(inodep,filep) < 0)
+    {
+        pr_err("DCB1M: Failed to open port.\n");
+        return -EIO;
+    }
+
+    pr_info("DCB1M: Opened port");
     return 0;
 }
 
+
+
 static int dcb1m_release(struct inode *inodep, struct file *filep)
 {
+
+    struct dcb1m_ctx *ctx = filep->private_data;
+
+    filp_close(ctx->tty_f,NULL);
+    mutex_destroy(&ctx->lock);
+    kfree(ctx);
+    pr_info("DCB1M: Port closed\n");
     return 0;
 }
 
@@ -168,38 +251,81 @@ static int dcb1m_release(struct inode *inodep, struct file *filep)
 
 static ssize_t dcb1m_write(struct file *filep, const char __user *buffer, size_t len, loff_t *offset)
 {
-    char *kernel_buf;
-    int ret;
-
-    if (!target_tty)
-        return -EIO;
-
-    kernel_buf = kmalloc(len, GFP_KERNEL);
-    if (!kernel_buf)
-        return -ENOMEM;
-
-    if (copy_from_user(kernel_buf, buffer, len))
+    struct dcb1m_ctx *ctx = filep->private_data;
+    loff_t pos = 0;
+    char* kbuf;
+    ssize_t ret;
+    
+    if (!len)
     {
-        kfree(kernel_buf);
-        return -EFAULT;
+        return 0;
+    }
+    if (len > 256)
+    {
+        len = 256;
     }
 
-    ret = tty_send_data(target_tty, kernel_buf, len);
-    kfree(kernel_buf);
+    kbuf = kmalloc(len, GFP_KERNEL);
+    if (!kbuf)
+    {
+        pr_err("DCB1M: Unable to allocate buffer.\n");
+        return -ENOMEM;
+    }
+    if (copy_from_user(kbuf, buffer, len))
+    {
+        kfree(kbuf);
+        pr_err("DCB1M: Failed to copy data to buffer.\n");
+        return -EINVAL;      
+    }
 
-    pr_info("DCB1M: Data sent %d bytes\n",ret);
-    return (ret < 0) ? ret : len;
+    mutex_lock(&ctx->lock);
+    sync_nonblock(ctx->tty_f, filep);
+    ret = tty_send_data(ctx,kbuf,len);
+    mutex_unlock(&ctx->lock);
+
+    kfree(kbuf);
+    return ret;
 }
+
+static ssize_t dcb1m_read(struct file *filep, char __user *buffer, size_t len, loff_t *offset)
+{
+    struct dcb1m_ctx *ctx = filep->private_data;
+    char *kbuf;
+    ssize_t ret;
+
+    if (!len)
+    {
+        return 0;
+    }
+    if (len > 256)
+    {
+        len = 256;
+    }
+
+    kbuf = kmalloc(len, GFP_KERNEL);
+    if (!kbuf)
+    {
+        pr_err("DCB1M: Unable to allocate buffer.\n");
+        return -ENOMEM;
+    }
+
+    sync_nonblock(ctx->tty_f, filep);
+    ret = tty_read_data(ctx, kbuf, len);
+
+    if (ret > 0 && copy_to_user(buffer,kbuf,ret))
+    {
+        ret = -EFAULT;
+    }
+    kfree(kbuf);
+    return ret;
+}
+
 
 static long dcb1m_ioctl(struct file *filep, unsigned int request, unsigned long status)
 {
     return 0;
 }
 
-static ssize_t dcb1m_read(struct file * filep, char * buf, size_t len, loff_t * offset)
-{
-    return 0;
-}
 
 static struct file_operations fops = {
     .owner = THIS_MODULE,
@@ -245,27 +371,14 @@ static int __init dcb1m_init(void)
         return -1;
     }
 
-    if (init_uart() < 0)
-    {
-        pr_err("DCB1M: Failed to initialize UART\n");
-        device_destroy(dev_class, dev_num);
-        class_destroy(dev_class);
-        cdev_del(&my_cdev);
-        unregister_chrdev_region(dev_num, 1);
-        return -EIO;
-    }
-
-    pr_info("DCB1M: Module loaded, /dev/ttyDCB1M created\n");
+    
+    pr_info("DCB1M: Module loaded, /dev/ttyDCB1M_U created\n");
 
     return 0;
 }
 
 static void __exit dcb1m_exit(void)
 {
-    if (target_tty && !IS_ERR(target_tty))
-    {
-        tty_kclose(target_tty);
-    }
 
     device_destroy(dev_class, dev_num);
     class_destroy(dev_class);
