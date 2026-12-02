@@ -380,13 +380,14 @@ static long dcb1m_ioctl(struct file *filep, unsigned int request, unsigned long 
     {
     case 0: // set frequency
         
-        /*float freq_i = (float) status;
-        set_register(ctx,REG_2,(unsigned char)freq_i);*/
-        set_frequency(ctx,(float)status);
+        float freq_i = /*(float)*/ status - 50;
+        set_register(ctx,REG_2,(unsigned char)freq_i);
+        //set_frequency(ctx,(float)status);
         break;
     
     case 1: // get frequency
-        long freq_o = (long) get_frequency(ctx);
+        //long freq_o = (long) get_frequency(ctx);
+        long freq_o = get_register(ctx,REG_2);
         put_user(freq_o, (long __user*)status);
         break;
 
