@@ -15,7 +15,16 @@ MODULE_AUTHOR("Daniel Masek");
 
 #define DEVICE_NAME "ttyDCB1M_U"
 
-#define TARGET_TTY_DEV "/dev/ttyUSB1"
+// params
+
+static char* target_port = "/dev/ttyUSB0";
+module_param(target_port,charp,0444);
+
+static int baud_rate = 115200;
+module_param(baud_rate,int,0444);
+
+//static float frequency_init = 22.5;
+//module_param(frequency_init,float,0444);
 
 //Registers
 #define REG_0 0x00
@@ -147,7 +156,7 @@ static int set_register(struct dcb1m_ctx *ctx,unsigned char reg, char value)
     return 0;
 }
 
-static unsigned long get_register(struct dcb1m_ctx *ctx, char reg)
+static unsigned char get_register(struct dcb1m_ctx *ctx, char reg)
 {
     struct tty_struct *tty = extract_tty(ctx);
 
@@ -166,6 +175,20 @@ static unsigned long get_register(struct dcb1m_ctx *ctx, char reg)
     set_hdc(tty,0);
 
     return response;
+}
+
+static void set_frequency(struct dcb1m_ctx *ctx, float value)
+{
+
+}
+
+static float get_frequency(struct dcb1m_ctx *ctx)
+{
+    unsigned char value = get_register(ctx,REG_2);
+    // uint8_t val = (uint8_t)((freq - 5) * 10);
+    float freq = ((value / 10) + 5);
+    //pr_info("DCB1M: Freq %f\n",freq);
+    return freq;
 }
 
 static int set_baud_rate(struct dcb1m_ctx *ctx, int  baudrate)
@@ -228,15 +251,15 @@ static int init_uart(struct inode* inode, struct file*file)
     mutex_init(&ctx->lock);
 
 
-    ctx->tty_f = filp_open(TARGET_TTY_DEV, O_RDWR | O_NOCTTY, 0);
+    ctx->tty_f = filp_open(target_port, O_RDWR | O_NOCTTY, 0);
     if (IS_ERR(ctx->tty_f))
     {
-        pr_err("DCB1M: Failed to open %s\n",TARGET_TTY_DEV);
+        pr_err("DCB1M: Failed to open %s\n",target_port);
         kfree(ctx);
         return -EINVAL;
     }
 
-    set_baud_rate(ctx,115200);
+    set_baud_rate(ctx,baud_rate);
 
     file->private_data = ctx;
 
@@ -357,17 +380,13 @@ static long dcb1m_ioctl(struct file *filep, unsigned int request, unsigned long 
     {
     case 0: // set frequency
         
-        if (status < 50 || status > 300)
-        {
-            pr_err("DCB1M: Invalid frequency\n");
-            return -EINVAL;
-        }
-        long freq_i = status - 50;
-        set_register(ctx,REG_2,(unsigned char)freq_i);
+        /*float freq_i = (float) status;
+        set_register(ctx,REG_2,(unsigned char)freq_i);*/
+        set_frequency(ctx,(float)status);
         break;
     
     case 1: // get frequency
-        long freq_o = get_register(ctx,REG_2);
+        long freq_o = (long) get_frequency(ctx);
         put_user(freq_o, (long __user*)status);
         break;
 
