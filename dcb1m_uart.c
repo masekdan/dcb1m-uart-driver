@@ -82,7 +82,7 @@ static int set_hdc(struct tty_struct *tty, int status)
 {
 
     if (!tty || !tty->ops->tiocmget || !tty->ops->tiocmset)
-        return -EINVAL;
+        return -EIO;
 
     if (status)
     {
@@ -202,7 +202,7 @@ static int set_baud_rate(struct dcb1m_ctx *ctx, int  baudrate)
         pr_err("DCB1M: Failed to extract tty\n.");
         filp_close(ctx->tty_f, NULL);
         kfree(ctx);
-        return -EINVAL;
+        return -EIO;
     }
 
     down_read(&tty->termios_rwsem);
@@ -245,7 +245,7 @@ static int init_uart(struct inode* inode, struct file*file)
     if (!ctx)
     {
         pr_err("DCB1M: Failed to allocate context.\n");
-        return -EINVAL;
+        return -ENOMEM;
     }
 
     mutex_init(&ctx->lock);
@@ -256,7 +256,7 @@ static int init_uart(struct inode* inode, struct file*file)
     {
         pr_err("DCB1M: Failed to open %s\n",target_port);
         kfree(ctx);
-        return -EINVAL;
+        return -ENODEV;
     }
 
     set_baud_rate(ctx,baud_rate);
@@ -323,7 +323,7 @@ static ssize_t dcb1m_write(struct file *filep, const char __user *buffer, size_t
     {
         kfree(kbuf);
         pr_err("DCB1M: Failed to copy data to buffer.\n");
-        return -EINVAL;      
+        return -EINVAL;
     }
 
     mutex_lock(&ctx->lock);
@@ -380,7 +380,7 @@ static long dcb1m_ioctl(struct file *filep, unsigned int request, unsigned long 
     {
     case 0: // set frequency
         
-        float freq_i = /*(float)*/ status - 50;
+        unsigned char freq_i = /*(float)*/ status - 50;
         set_register(ctx,REG_2,(unsigned char)freq_i);
         //set_frequency(ctx,(float)status);
         break;
